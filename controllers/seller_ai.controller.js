@@ -1,8 +1,9 @@
 const db = require('../config/db');
 const { sendSuccess, sendError } = require('../utils/response');
 const { generateJSON } = require('../services/ai.service');
-const { LISTING_SYSTEM, REVIEW_REPLY_SYSTEM, REFUND_REPLY_SYSTEM } = require('../ai/prompts');
+const { LISTING_SYSTEM, REVIEW_REPLY_SYSTEM, REFUND_REPLY_SYSTEM, PRICING_SYSTEM, INSIGHTS_SYSTEM } = require('../ai/prompts');
 const { redact } = require('../utils/redact');
+const { SELLER_FEE_PERCENT, MIN_SELLER_PRICE, stripFee } = require('../utils/pricing');
 
 const clip = (value, length) => String(value || '').trim().slice(0, length);
 
@@ -227,4 +228,183 @@ const refundReply = async (req, res) => {
   }
 };
 
-module.exports = { generateListing, getQuota, reviewReply, refundReply };
+const ownsStore = async (userId, storeId) =>
+  UUID.test(storeId || '') && (await db.query(
+    'SELECT 1 FROM stores WHERE id=$1 AND user_id=$2 AND is_deleted=false AND is_active=true',
+    [storeId, userId])).rows.length > 0;
+
+// POST /api/seller/ai/price-advice
+const priceAdvice = async (req, res) => {
+  try {
+    const price = Number(req.body.seller_price);
+    if (!Number.isFinite(price) || price <= 0) return sendError(res, 400, 'seller_price is required');
+    const storeId = req.headers['x-store-id'];
+    if (!(await ownsStore(req.user.id, storeId))) return sendError(res, 400, 'Valid active store required');
+
+    const listed = Math.round(price * (1 + SELLER_FEE_PERCENT) * 100) / 100;
+    const facts = {
+      you_enter: price, buyer_sees: listed,
+      platform_fee_percent: SELLER_FEE_PERCENT * 100, fee_amount: +(listed - price).toFixed(2),
+      min_allowed: MIN_SELLER_PRICE
+    };
+    const base = { facts, warning: null, peers: null, advice: null };
+
+    if (price < MIN_SELLER_PRICE) {
+      base.warning = `Minimum price is ₦${MIN_SELLER_PRICE.toLocaleString()}. Enter the amount you want to receive; MarketMix adds a ${facts.platform_fee_percent}% fee on top for buyers.`;
+      return sendSuccess(res, 200, 'Price checked', base);
+    }
+
+    const { subcategory_id, product_id } = req.body;
+    if (!UUID.test(subcategory_id || '')) return sendSuccess(res, 200, 'Price checked', base);
+
+    const p = (await db.query(
+      `SELECT COUNT(*)::int n, MIN(x) lo, MAX(x) hi,
+              PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY x) med
+       FROM (SELECT COALESCE(seller_price, price / $5) x FROM products
+             WHERE seller_id=$1 AND store_id=$2 AND subcategory_id=$3
+               AND is_active AND NOT is_deleted
+               AND ($4::uuid IS NULL OR id <> $4::uuid)) t`,
+      [req.user.id, storeId, subcategory_id, UUID.test(product_id || '') ? product_id : null, 1 + SELLER_FEE_PERCENT]
+    )).rows[0];
+
+    if (p.n < 2) return sendSuccess(res, 200, 'Price checked', base);
+
+    const peers = {
+      count: p.n, lowest: +p.lo, median: Math.round(p.med), highest: +p.hi,
+      pct_vs_median: Math.round(((price - p.med) / p.med) * 100)
+    };
+    base.peers = peers;
+
+    const { json, tokens, provider } = await generateJSON({
+      system: PRICING_SYSTEM, prompt: JSON.stringify({ facts, peers }), maxTokens: 250
+    });
+    base.advice = tidy(json?.advice, 300) || null;
+    await logUsage(req.user.id, `price:${provider}`, tokens, 'ok');
+    return sendSuccess(res, 200, 'Price checked', {
+      ...base, quota: { used: req.aiQuota.used + 1, limit: req.aiQuota.limit }
+    });
+  } catch (e) {
+    await logUsage(req.user.id, 'price', 0, 'error');
+    console.error('priceAdvice error:', e.message);
+    return sendError(res, e.status === 429 ? 429 : 502, 'Could not generate price advice');
+  }
+};
+
+const digestCache = new Map();
+const answerCache = new Map();
+const lastCall = new Map();
+const DIGEST_TTL = 5 * 60e3;
+const ANSWER_TTL = 10 * 60e3;
+const MIN_GAP = 3000;
+
+async function buildDigest(sellerId, storeId) {
+  const key = `${sellerId}:${storeId}`;
+  const hit = digestCache.get(key);
+  if (hit && Date.now() - hit.at < DIGEST_TTL) return hit.data;
+
+  const b = (await db.query(
+    `SELECT (date_trunc('month', NOW() AT TIME ZONE 'Africa/Lagos') AT TIME ZONE 'Africa/Lagos') AS this_start,
+            ((date_trunc('month', NOW() AT TIME ZONE 'Africa/Lagos') - INTERVAL '1 month') AT TIME ZONE 'Africa/Lagos') AS last_start`
+  )).rows[0];
+
+  const [prod, ord, stock, rev, ref] = await Promise.all([
+    db.query(
+      `SELECT p.name,
+         COALESCE(SUM(oi.quantity) FILTER (WHERE o.paid_at >= $3),0)::int this_units,
+         COALESCE(SUM(oi.quantity*oi.price_at_purchase) FILTER (WHERE o.paid_at >= $3),0) this_gross,
+         COALESCE(SUM(oi.quantity) FILTER (WHERE o.paid_at < $3),0)::int last_units,
+         COALESCE(SUM(oi.quantity*oi.price_at_purchase) FILTER (WHERE o.paid_at < $3),0) last_gross
+       FROM order_items oi JOIN orders o ON o.id=oi.order_id JOIN products p ON p.id=oi.product_id
+       WHERE oi.seller_id=$1 AND oi.store_id=$2 AND o.payment_status='paid' AND o.paid_at >= $4
+       GROUP BY p.id, p.name`, [sellerId, storeId, b.this_start, b.last_start]),
+    db.query(
+      `SELECT COUNT(DISTINCT o.id) FILTER (WHERE o.paid_at >= $3)::int this_orders,
+              COUNT(DISTINCT o.id) FILTER (WHERE o.paid_at < $3)::int last_orders
+       FROM order_items oi JOIN orders o ON o.id=oi.order_id
+       WHERE oi.seller_id=$1 AND oi.store_id=$2 AND o.payment_status='paid' AND o.paid_at >= $4`,
+      [sellerId, storeId, b.this_start, b.last_start]),
+    db.query(
+      `SELECT name, stock_quantity FROM products
+       WHERE seller_id=$1 AND store_id=$2 AND is_active AND NOT is_deleted AND stock_quantity <= 10
+       ORDER BY stock_quantity, name LIMIT 10`, [sellerId, storeId]),
+    db.query(
+      `SELECT COUNT(*)::int n, ROUND(AVG(r.rating),2) avg FROM reviews r JOIN products p ON p.id=r.product_id
+       WHERE p.seller_id=$1 AND p.store_id=$2 AND r.is_deleted=false AND r.is_approved=true
+         AND r.moderation_status='published' AND r.created_at >= NOW() - INTERVAL '30 days'`, [sellerId, storeId]),
+    db.query(
+      `SELECT COUNT(DISTINCT rc.id)::int n FROM refund_cases rc
+       JOIN order_items oi ON oi.id=rc.order_item_id AND oi.seller_id=rc.seller_id
+       WHERE oi.store_id=$1 AND oi.seller_id=$2 AND rc.created_at >= $3`, [storeId, sellerId, b.this_start])
+  ]);
+
+  const net = value => Math.round(stripFee(+value));
+  const rows = prod.rows.map(r => ({
+    product: r.name,
+    this_month_units: r.this_units,
+    this_month_net: net(r.this_gross),
+    last_month_units: r.last_units,
+    last_month_net: net(r.last_gross)
+  }));
+  const top = key => [...rows].sort((a, b2) => b2[key] - a[key]).filter(r => r[key] > 0).slice(0, 5);
+  const sum = key => rows.reduce((total, row) => total + row[key], 0);
+
+  const data = {
+    this_month: { net_sales: sum('this_month_net'), orders: ord.rows[0].this_orders },
+    last_month: { net_sales: sum('last_month_net'), orders: ord.rows[0].last_orders },
+    top_products_this_month: top('this_month_net').map(({ product, this_month_units, this_month_net }) => ({
+      product, units: this_month_units, net_sales: this_month_net
+    })),
+    top_products_last_month: top('last_month_net').map(({ product, last_month_units, last_month_net }) => ({
+      product, units: last_month_units, net_sales: last_month_net
+    })),
+    low_or_out_of_stock: stock.rows.map(s => ({ product: s.name, stock: s.stock_quantity })),
+    reviews_last_30_days: { count: rev.rows[0].n, average: +rev.rows[0].avg || null },
+    refund_reports_this_month: ref.rows[0].n
+  };
+  digestCache.set(key, { at: Date.now(), data });
+  return data;
+}
+
+// POST /api/seller/ai/insights
+const insights = async (req, res) => {
+  const sellerId = req.user.id;
+  try {
+    const question = clip(req.body.question, 300);
+    if (question.length < 3) return sendError(res, 400, 'Ask a question');
+    const storeId = req.headers['x-store-id'];
+    if (!(await ownsStore(sellerId, storeId))) return sendError(res, 400, 'Valid active store required');
+
+    const now = Date.now();
+    if (now - (lastCall.get(sellerId) || 0) < MIN_GAP) return sendError(res, 429, 'Slow down a little');
+    lastCall.set(sellerId, now);
+
+    const cacheKey = `${sellerId}:${storeId}:${question.toLowerCase()}`;
+    const cached = answerCache.get(cacheKey);
+    if (cached && now - cached.at < ANSWER_TTL) {
+      return sendSuccess(res, 200, 'Answer ready', { answer: cached.answer, cached: true, quota: req.aiQuota });
+    }
+
+    const data = await buildDigest(sellerId, storeId);
+    const { json, tokens, provider } = await generateJSON({
+      system: INSIGHTS_SYSTEM, prompt: JSON.stringify({ question, data }), maxTokens: 400
+    });
+    const answer = tidy(json?.answer, 600);
+    if (!answer) {
+      await logUsage(sellerId, 'insights', tokens, 'error');
+      return sendError(res, 502, 'Unusable answer, try again');
+    }
+
+    answerCache.set(cacheKey, { at: now, answer });
+    await logUsage(sellerId, `insights:${provider}`, tokens, 'ok');
+    return sendSuccess(res, 200, 'Answer ready', {
+      answer, quota: { used: req.aiQuota.used + 1, limit: req.aiQuota.limit }
+    });
+  } catch (e) {
+    await logUsage(sellerId, 'insights', 0, 'error');
+    console.error('insights error:', e.message);
+    return sendError(res, e.status === 429 ? 429 : 502,
+      e.status === 429 ? 'AI is busy, try again in a minute' : 'Could not answer right now');
+  }
+};
+
+module.exports = { generateListing, getQuota, reviewReply, refundReply, priceAdvice, insights };
