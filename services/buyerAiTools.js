@@ -14,6 +14,7 @@ async function getCategories() {
 }
 
 const num = value => (Number.isFinite(+value) && +value > 0 ? +value : null);
+const like = value => `%${String(value).replace(/[\\%_]/g, '\\$&')}%`;
 
 async function searchProducts(filters, limit = 12) {
   const params = [];
@@ -26,6 +27,7 @@ async function searchProducts(filters, limit = 12) {
     'p.is_deleted = false',
     'COALESCE(p.admin_disabled, false) = false',
     'p.stock_quantity > 0',
+    '(s.id IS NULL OR (s.is_active = true AND s.is_deleted = false))',
     `NOT EXISTS (
       SELECT 1 FROM users u
       WHERE u.id=p.seller_id AND u.is_suspended = true
@@ -38,17 +40,17 @@ async function searchProducts(filters, limit = 12) {
   if (num(filters.max_price)) where.push(`p.price <= ${add(num(filters.max_price))}`);
   if (filters.condition) {
     where.push(
-      `COALESCE(p.category_meta->>'condition', p.dynamic_fields->>'condition') ILIKE ${add(`%${filters.condition}%`)}`
+      `COALESCE(p.category_meta->>'condition', p.dynamic_fields->>'condition') ILIKE ${add(like(filters.condition))}`
     );
   }
   if (filters.location) {
-    const location = add(`%${filters.location}%`);
+    const location = add(like(filters.location));
     where.push(`(p.vendor_location ILIKE ${location} OR s.business_address ILIKE ${location})`);
   }
 
   const keywords = (filters.keywords || []).slice(0, 6);
   const scoreParts = keywords.map(keyword => {
-    const pattern = add(`%${keyword}%`);
+    const pattern = add(like(keyword));
     return `(CASE WHEN p.name ILIKE ${pattern} THEN 3 ELSE 0 END
       + CASE WHEN p.description ILIKE ${pattern}
               OR c.name ILIKE ${pattern}
@@ -105,22 +107,19 @@ async function referenceBand(name) {
 }
 
 const needsOptions = product => {
-  const arr = value => {
+  const count = value => {
     try {
       const parsed = typeof value === 'string' ? JSON.parse(value) : value;
-      return Array.isArray(parsed) ? parsed.length : 0;
+      return Array.isArray(parsed) ? parsed.length : (parsed ? 1 : 0);
     } catch {
-      return 0;
+      return String(value || '').trim() ? 1 : 0;
     }
   };
   const meta = { ...(product.category_meta || {}), ...(product.dynamic_fields || {}) };
-  return arr(product.variants) > 0
-    || ['size', 'color', 'storage'].some(key =>
-      arr(meta[key]) > 1 ||
-      (typeof meta[key] === 'string' && meta[key].includes(','))
-    )
-    || String(product.color || '').includes(',')
-    || String(product.size || '').includes(',');
+  return count(product.variants) > 0
+    || count(product.color) > 0
+    || count(product.size) > 0
+    || ['size', 'color', 'storage', 'gender'].some(key => count(meta[key]) > 0);
 };
 
 module.exports = { getCategories, searchProducts, referenceBand, needsOptions };

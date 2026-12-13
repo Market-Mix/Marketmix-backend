@@ -18,7 +18,7 @@ router.get('/release-escrow', async (req, res) => {
       `SELECT et.*, o.status AS order_status, o.delivery_confirmed_at
        FROM escrow_transactions et
        JOIN orders o ON o.id = et.order_id
-       WHERE et.status = 'held' AND o.status <> 'cancelled'
+       WHERE et.status = 'held' AND o.status IN ('shipped', 'delivered')
          AND ((o.delivery_confirmed_at IS NULL AND et.held_at <= NOW() - INTERVAL '2 days')
            OR o.delivery_confirmed_at <= NOW() - INTERVAL '24 hours')
          AND NOT EXISTS (

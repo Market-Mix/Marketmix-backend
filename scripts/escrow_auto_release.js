@@ -13,7 +13,7 @@ async function autoReleaseEscrow() {
       `SELECT et.*, o.id AS order_id, o.status AS order_status, o.delivery_confirmed_at
        FROM escrow_transactions et
        JOIN orders o ON o.id = et.order_id
-       WHERE et.status = 'held' AND o.status <> 'cancelled'
+       WHERE et.status = 'held' AND o.status IN ('shipped', 'delivered')
          AND ((o.delivery_confirmed_at IS NULL AND et.held_at <= NOW() - INTERVAL '2 days')
            OR o.delivery_confirmed_at <= NOW() - INTERVAL '24 hours')
          AND NOT EXISTS (
@@ -26,7 +26,10 @@ async function autoReleaseEscrow() {
     console.log(`Found ${due.rows.length} escrows to auto-release`);
 
     for (const row of due.rows) {
-      const netAmount = await releaseEscrowRow(client, row, 'Auto-released after 3 days');
+      const releaseReason = row.delivery_confirmed_at
+        ? 'Auto-released 24 hours after delivery confirmation'
+        : 'Auto-released 48 hours after payment';
+      const netAmount = await releaseEscrowRow(client, row, releaseReason);
 
       // Update order status
       await client.query(
@@ -39,7 +42,7 @@ async function autoReleaseEscrow() {
       await client.query(
         `INSERT INTO notifications(user_id,title,message,type,is_read,is_deleted,created_at,updated_at)
          VALUES($1,$2,$3,'payment',FALSE,FALSE,NOW(),NOW())`,
-        [row.seller_id, 'Funds Auto-Released', `₦${netAmount.toFixed(2)} has been auto-released after 3 days.`]
+        [row.seller_id, 'Funds Auto-Released', `₦${netAmount.toFixed(2)} has been ${releaseReason.toLowerCase()}.`]
       );
 
       // Notify buyer
