@@ -1,8 +1,5 @@
 const db = require('../config/db');
 const { sendSuccess, sendError } = require('../utils/response');
-const { stripFee } = require('../utils/pricing');
-const { recoverSellerDebtFromEscrowRelease } = require('../services/sellerDebtRecoveryService');
-const { createDedupedNotification } = require('./notification.controller');
  const { notifySeller } = require('../utils/sellerEmailService');
  const { notifyBuyer } = require('../utils/sellerEmailService');
 
@@ -487,94 +484,6 @@ const confirmDelivery = async (req, res) => {
       orderId 
      }).catch(e => console.error('EMAIL FAIL:', e));
     
-    // Release escrow when buyer confirms delivery
-    const escrowUpdate = await db.query(
-      `UPDATE escrow_transactions
-       SET status = 'released',
-           released_at = NOW(),
-           updated_at = NOW()
-       WHERE order_id = $1 AND status = 'held'
-       RETURNING id, seller_id, store_id, amount`,
-      [orderId]
-    );
-
-    // Credit seller balance and insert earnings per released escrow row
-   if (escrowUpdate.rows.length) {
-      for (const { id, seller_id, store_id, amount } of escrowUpdate.rows) {
-        const netAmount = stripFee(amount);
-
-        await recoverSellerDebtFromEscrowRelease(null, {
-          sellerId: seller_id,
-          releaseAmount: netAmount,
-          orderId,
-          escrowId: id,
-          context: 'confirm-delivery-release'
-        });
-
-        await db.query(
-          `UPDATE seller_profiles
-           SET available_balance = available_balance + $1,
-               total_earnings = total_earnings + $1,
-               updated_at = NOW()
-           WHERE user_id = $2`,
-          [netAmount, seller_id]
-        );
-
-        try {
-          await db.query(
-            `INSERT INTO notifications
-               (user_id, title, message, type, link, is_read, is_deleted, created_at, updated_at)
-             VALUES ($1,'Funds Released',$2,'payment',$3,FALSE,FALSE,NOW(),NOW())`,
-            [
-              seller_id,
-              `₦${netAmount.toFixed(2)} has been released to your account for order #${orderId.toString().slice(0,8).toUpperCase()}.`,
-              '/sellers/sellers%20earning.html'
-            ]
-          );
-        } catch (e) {
-          console.error('Notification insert failed:', e.message);
-        }
-
-        try {
-          await createDedupedNotification({
-            userId: seller_id,
-            title: 'Payment Received',
-            message: `Payment for Order #${orderId} has been released into your earnings.`,
-            type: 'payment',
-            referenceId: orderId,
-            link: '/sellers/sellers%20earning.html'
-          });
-        } catch (e) {
-          console.warn('Payment release notification failed:', e.message || e);
-        }
-
-        notifySeller(seller_id, 'paymentReceived', {
-          orderId, amount: netAmount
-        }).catch(() => {});
-
-        // insert one earnings row per order_item for this seller/order so
-        // Recent Transactions + Product Revenue tables populate
-        try {
-          const items = await db.query(
-            `SELECT id, product_id, quantity, price_at_purchase FROM order_items WHERE order_id=$1 AND seller_id=$2`,
-            [orderId, seller_id]
-          );
-
-          for (const it of items.rows) {
-            const gross = parseFloat(it.price_at_purchase) * it.quantity;
-            await db.query(
-              `INSERT INTO earnings (seller_id, store_id, order_id, order_item_id, amount, net_amount, status, created_at)
-               VALUES ($1,$2,$3,$4,$5,$6,'available',NOW())`,
-              [seller_id, store_id, orderId, it.id, gross, stripFee(gross)]
-            );
-          }
-        } catch (e) {
-          console.error('Earnings insert failed for seller', seller_id, e.message);
-        }
-      }
-    }
-  
-
     console.log(`✅ Delivery confirmed for order ${orderId} by user ${user_id}`);
 
     return sendSuccess(res, 200, 'Delivery confirmed successfully', {
@@ -906,60 +815,6 @@ const confirmVendorDelivery = async (req, res) => {
       await db.query(`UPDATE orders SET status='delivered', updated_at=NOW() WHERE id=$1`, [vo.order_id]);
     }
     notifyBuyer(req.user.id, 'orderDelivered', { orderId: vendorOrderId }).catch(()=>{});
-
-    const escrowUpdate = await db.query(
-      `UPDATE escrow_transactions SET status='released', released_at=NOW(), updated_at=NOW()
-       WHERE order_id=$1 AND seller_id=$2 AND status='held'
-       RETURNING id, seller_id, store_id, amount`,
-      [vo.order_id, vo.seller_id]
-    );
-
-    if (escrowUpdate.rows.length) {
-      for (const { id, seller_id, store_id, amount } of escrowUpdate.rows) {
-        const netAmount = stripFee(amount);
-
-        await recoverSellerDebtFromEscrowRelease(null, {
-          sellerId: seller_id,
-          releaseAmount: netAmount,
-          orderId: vo.order_id,
-          escrowId: id,
-          context: 'confirm-vendor-delivery'
-        });
-
-        await db.query(
-          `UPDATE seller_profiles SET available_balance = available_balance + $1, total_earnings = total_earnings + $1, updated_at = NOW() WHERE user_id = $2`,
-          [netAmount, seller_id]
-        );
-
-        try {
-          await db.query(
-            `INSERT INTO notifications (user_id, title, message, type, link, is_read, is_deleted, created_at, updated_at)
-             VALUES ($1,'Funds Released',$2,'payment',$3,FALSE,FALSE,NOW(),NOW())`,
-            [seller_id, `₦${netAmount.toFixed(2)} has been released to your account for order #${vo.order_id.toString().slice(0,8).toUpperCase()}.`, '/sellers/sellers%20earning.html']
-          );
-        } catch (e) {
-          console.error('Notification insert failed:', e.message);
-        }
-
-        try {
-          const items = await db.query(
-            `SELECT id, product_id, quantity, price_at_purchase FROM order_items WHERE order_id=$1 AND seller_id=$2`,
-            [vo.order_id, seller_id]
-          );
-
-          for (const it of items.rows) {
-            const gross = parseFloat(it.price_at_purchase) * it.quantity;
-            await db.query(
-              `INSERT INTO earnings (seller_id, store_id, order_id, order_item_id, amount, net_amount, status, created_at)
-               VALUES ($1,$2,$3,$4,$5,$6,'available',NOW())`,
-              [seller_id, store_id, vo.order_id, it.id, gross, stripFee(gross)]
-            );
-          }
-        } catch (e) {
-          console.error('Earnings insert failed for seller', seller_id, e.message);
-        }
-      }
-    }
 
     return sendSuccess(res, 200, 'Delivery confirmed', { vendorOrderId, message: 'You now have 24 hours to report any issues' });
   } catch (error) { return sendError(res, 500, 'Error confirming delivery', error); }

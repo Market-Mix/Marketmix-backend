@@ -18,11 +18,12 @@ router.get('/release-escrow', async (req, res) => {
       `SELECT et.*, o.status AS order_status, o.delivery_confirmed_at
        FROM escrow_transactions et
        JOIN orders o ON o.id = et.order_id
-       WHERE et.status = 'held'
-         AND (
-           (o.status = 'delivered')
-           OR
-           (et.held_at <= NOW() - INTERVAL '2 days')
+       WHERE et.status = 'held' AND o.status <> 'cancelled'
+         AND ((o.delivery_confirmed_at IS NULL AND et.held_at <= NOW() - INTERVAL '2 days')
+           OR o.delivery_confirmed_at <= NOW() - INTERVAL '24 hours')
+         AND NOT EXISTS (
+           SELECT 1 FROM order_reports r
+           WHERE r.order_id = o.id AND r.status IN ('pending','under_review')
          )
        FOR UPDATE SKIP LOCKED`
     );
