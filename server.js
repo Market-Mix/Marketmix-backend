@@ -93,6 +93,7 @@ const couponsRoutes = require('./routes/coupons.routes');
 
 // Mount routes — ORDER MATTERS
 app.use('/api/auth', authRoutes);
+app.use('/api/buyer/ai', require('./routes/buyer_ai.routes'));
 app.use('/api/buyer', buyerRoutes);
 app.use('/api/admin/notifications', require('./routes/admin_notifications.routes'));
 app.use('/api/admin/cms', require('./routes/admin_cms.routes'));
