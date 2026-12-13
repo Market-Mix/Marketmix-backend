@@ -2,6 +2,7 @@ const db = require('../config/db');
 const { sendSuccess, sendError } = require('../utils/response');
 const { generateJSON } = require('../services/ai.service');
 const { LISTING_SYSTEM, REVIEW_REPLY_SYSTEM, REFUND_REPLY_SYSTEM, PRICING_SYSTEM, INSIGHTS_SYSTEM } = require('../ai/prompts');
+const playbook = require('../ai/playbook');
 const { redact } = require('../utils/redact');
 const { SELLER_FEE_PERCENT, MIN_SELLER_PRICE, stripFee } = require('../utils/pricing');
 
@@ -247,7 +248,7 @@ const priceAdvice = async (req, res) => {
       platform_fee_percent: SELLER_FEE_PERCENT * 100, fee_amount: +(listed - price).toFixed(2),
       min_allowed: MIN_SELLER_PRICE
     };
-    const base = { facts, warning: null, peers: null, advice: null };
+    const base = { facts, warning: null, peers: null, market: null, advice: null };
 
     if (price < MIN_SELLER_PRICE) {
       base.warning = `Minimum price is ₦${MIN_SELLER_PRICE.toLocaleString()}. Enter the amount you want to receive; MarketMix adds a ${facts.platform_fee_percent}% fee on top for buyers.`;
@@ -257,26 +258,34 @@ const priceAdvice = async (req, res) => {
     const { subcategory_id, product_id } = req.body;
     if (!UUID.test(subcategory_id || '')) return sendSuccess(res, 200, 'Price checked', base);
 
-    const p = (await db.query(
-      `SELECT COUNT(*)::int n, MIN(x) lo, MAX(x) hi,
-              PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY x) med
-       FROM (SELECT COALESCE(seller_price, price / $5) x FROM products
-             WHERE seller_id=$1 AND store_id=$2 AND subcategory_id=$3
-               AND is_active AND NOT is_deleted
-               AND ($4::uuid IS NULL OR id <> $4::uuid)) t`,
-      [req.user.id, storeId, subcategory_id, UUID.test(product_id || '') ? product_id : null, 1 + SELLER_FEE_PERCENT]
-    )).rows[0];
-
-    if (p.n < 2) return sendSuccess(res, 200, 'Price checked', base);
-
-    const peers = {
-      count: p.n, lowest: +p.lo, median: Math.round(p.med), highest: +p.hi,
-      pct_vs_median: Math.round(((price - p.med) / p.med) * 100)
-    };
+    const peerSql = scope => `
+      SELECT COUNT(*)::int n, MIN(x) lo, MAX(x) hi,
+             PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY x) med
+      FROM (SELECT COALESCE(seller_price, price / $4) x FROM products
+            WHERE subcategory_id=$1 AND is_active AND NOT is_deleted
+              AND ($2::uuid IS NULL OR id <> $2::uuid)
+              ${scope}) t`;
+    const pid = UUID.test(product_id || '') ? product_id : null;
+    const fee = 1 + SELLER_FEE_PERCENT;
+    const [own, market] = await Promise.all([
+      db.query(peerSql('AND seller_id=$3'), [subcategory_id, pid, req.user.id, fee]),
+      db.query(peerSql('AND seller_id<>$3'), [subcategory_id, pid, req.user.id, fee])
+    ]);
+    const shape = (r, comparedPrice) => r.n < 2 ? null : ({
+      count: r.n, lowest: +r.lo, median: Math.round(r.med), highest: +r.hi,
+      pct_vs_median: Math.round(((comparedPrice - r.med) / r.med) * 100)
+    });
+    const peers = shape(own.rows[0], price);
+    const marketPeers = shape(market.rows[0], price);
     base.peers = peers;
+    base.market = marketPeers;
+
+    if (!peers && !marketPeers) return sendSuccess(res, 200, 'Price checked', base);
 
     const { json, tokens, provider } = await generateJSON({
-      system: PRICING_SYSTEM, prompt: JSON.stringify({ facts, peers }), maxTokens: 250
+      system: PRICING_SYSTEM,
+      prompt: JSON.stringify({ facts, your_products: peers, other_sellers_same_subcategory: marketPeers }),
+      maxTokens: 250
     });
     base.advice = tidy(json?.advice, 300) || null;
     await logUsage(req.user.id, `price:${provider}`, tokens, 'ok');
@@ -294,7 +303,7 @@ const digestCache = new Map();
 const answerCache = new Map();
 const lastCall = new Map();
 const DIGEST_TTL = 5 * 60e3;
-const ANSWER_TTL = 10 * 60e3;
+const ANSWER_TTL = DIGEST_TTL;
 const MIN_GAP = 3000;
 
 async function buildDigest(sellerId, storeId) {
@@ -307,7 +316,7 @@ async function buildDigest(sellerId, storeId) {
             ((date_trunc('month', NOW() AT TIME ZONE 'Africa/Lagos') - INTERVAL '1 month') AT TIME ZONE 'Africa/Lagos') AS last_start`
   )).rows[0];
 
-  const [prod, ord, stock, rev, ref] = await Promise.all([
+  const [prod, ord, stock, rev, ref, fol, vw, pc, st] = await Promise.all([
     db.query(
       `SELECT p.name,
          COALESCE(SUM(oi.quantity) FILTER (WHERE o.paid_at >= $3),0)::int this_units,
@@ -334,7 +343,15 @@ async function buildDigest(sellerId, storeId) {
     db.query(
       `SELECT COUNT(DISTINCT rc.id)::int n FROM refund_cases rc
        JOIN order_items oi ON oi.id=rc.order_item_id AND oi.seller_id=rc.seller_id
-       WHERE oi.store_id=$1 AND oi.seller_id=$2 AND rc.created_at >= $3`, [storeId, sellerId, b.this_start])
+       WHERE oi.store_id=$1 AND oi.seller_id=$2 AND rc.created_at >= $3`, [storeId, sellerId, b.this_start]),
+    db.query(
+      'SELECT COUNT(DISTINCT buyer_id)::int n FROM shop_follows WHERE store_id=$1', [storeId]),
+    db.query(
+      'SELECT COALESCE(views,0)::int v FROM stores WHERE id=$1', [storeId]),
+    db.query(
+      'SELECT COUNT(*)::int n FROM products WHERE store_id=$1 AND is_active AND NOT is_deleted', [storeId]),
+    db.query(
+      'SELECT is_verified, rating FROM stores WHERE id=$1', [storeId])
   ]);
 
   const net = value => Math.round(stripFee(+value));
@@ -359,7 +376,12 @@ async function buildDigest(sellerId, storeId) {
     })),
     low_or_out_of_stock: stock.rows.map(s => ({ product: s.name, stock: s.stock_quantity })),
     reviews_last_30_days: { count: rev.rows[0].n, average: +rev.rows[0].avg || null },
-    refund_reports_this_month: ref.rows[0].n
+    refund_reports_this_month: ref.rows[0].n,
+    followers: fol.rows[0].n,
+    store_views_total: vw.rows[0].v,
+    active_products: pc.rows[0].n,
+    store_verified: st.rows[0].is_verified,
+    store_rating: +st.rows[0].rating || null
   };
   digestCache.set(key, { at: Date.now(), data });
   return data;
@@ -386,9 +408,11 @@ const insights = async (req, res) => {
 
     const data = await buildDigest(sellerId, storeId);
     const { json, tokens, provider } = await generateJSON({
-      system: INSIGHTS_SYSTEM, prompt: JSON.stringify({ question, data }), maxTokens: 400
+      system: INSIGHTS_SYSTEM,
+      prompt: JSON.stringify({ question, data, playbook }),
+      maxTokens: 500
     });
-    const answer = tidy(json?.answer, 600);
+    const answer = tidy(json?.answer, 700);
     if (!answer) {
       await logUsage(sellerId, 'insights', tokens, 'error');
       return sendError(res, 502, 'Unusable answer, try again');

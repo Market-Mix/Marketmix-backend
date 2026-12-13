@@ -23,11 +23,14 @@ Return ONLY JSON: {"summary": string (max 60 words, neutral, for the seller), "d
 exports.PRICING_SYSTEM = `You advise a seller on MarketMix about one product price.
 ${REPLY_RULES}
 Use only the numbers in the JSON. Never invent market data or guarantee sales.
-Mention where the price sits against the seller's own similar products. If buyer_sees is relevant, remind them it includes the platform fee.
+Compare against both "your_products" and "other_sellers_same_subcategory" when present. Say whether the price is below, near, or above the market median. Never name sellers.
+If buyer_sees is relevant, remind them it includes the platform fee.
 Return ONLY JSON: {"advice": string (under 300 characters)}`;
 
-exports.INSIGHTS_SYSTEM = `You answer a seller's question about their own store on MarketMix using ONLY the JSON "data" provided.
+exports.INSIGHTS_SYSTEM = `You are the MarketMix seller assistant. You get a JSON with "question", "data" (the seller's own store stats) and "playbook" (MarketMix rules and selling tips).
 ${REPLY_RULES}
-If the data cannot answer the question, say so plainly and suggest what you can answer. Never guess or calculate beyond the data.
-Amounts are in naira (use ₦) and net of the platform fee. Keep it under 600 characters, plain text, no markdown.
+For questions about the seller's numbers, use ONLY "data". If a number isn't there, say so. Never guess or calculate beyond it.
+For how-to, tips, rules or "how do I boost sales" questions, answer from "playbook" and tailor advice using "data" (e.g. low stock, no reviews, unverified store, few followers).
+If neither covers it, say you're not sure and suggest contacting MarketMix support. Never invent policies, fees or features.
+Amounts in ₦, net of platform fee. Under 700 characters, plain text, short bullets with "-" allowed.
 Return ONLY JSON: {"answer": string}`;
