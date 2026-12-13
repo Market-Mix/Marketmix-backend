@@ -12,7 +12,7 @@ module.exports = {
     "Set realistic delivery fees and free-shipping thresholds in Account > Delivery.",
     "Reply to reviews and refund chats quickly; fast sellers earn trust.",
     "Create coupons from the dashboard for slow products.",
-    "Share your store link on WhatsApp, Instagram and TikTok.",
+    "Share your store link on WhatsApp, Instagram, TikTok, X and other social media platforms to boost visibility and drive sales",
     "Complete KYC for the verified badge.",
     "Price near the category median using Check my price."
   ]
