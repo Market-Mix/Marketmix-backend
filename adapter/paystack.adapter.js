@@ -146,11 +146,11 @@ async function refund({ reference, amount, reason }) {
  */
 function verifyWebhookSignature(payload, signature) {
   const crypto = require('crypto');
-  const hash = crypto
-    .createHmac('sha512', SECRET_KEY)
-    .update(JSON.stringify(payload))
-    .digest('hex');
-  return hash === signature;
+  if (!SECRET_KEY || typeof signature !== 'string') return false;
+  const rawBody = Buffer.isBuffer(payload) ? payload : Buffer.from(JSON.stringify(payload));
+  const expected = crypto.createHmac('sha512', SECRET_KEY).update(rawBody).digest();
+  const received = Buffer.from(signature, 'hex');
+  return received.length === expected.length && crypto.timingSafeEqual(received, expected);
 }
 
 module.exports = { initiate, verify, refund, verifyWebhookSignature };

@@ -8,11 +8,13 @@ const { notifyBuyer } = require('../utils/sellerEmailService');
 router.post('/', express.json(), async (req, res) => {
   const signature = req.headers['x-ship-signature'];
   const key = process.env.SHIPBUBBLE_API_KEY;
-  if (signature && key) {
-    const expected = crypto.createHmac('sha512', key).update(JSON.stringify(req.body)).digest('hex');
-    if (signature !== expected) {
-      console.warn('Shipbubble signature mismatch — proceeding anyway, verify key source');
-    }
+  if (!signature || !key) {
+    return res.status(401).json({ received: false });
+  }
+  const expected = crypto.createHmac('sha512', key).update(JSON.stringify(req.body)).digest('hex');
+  if (signature !== expected) {
+    console.warn('Invalid Shipbubble webhook signature');
+    return res.status(401).json({ received: false });
   }
 
   res.status(200).json({ received: true });

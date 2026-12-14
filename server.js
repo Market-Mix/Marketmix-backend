@@ -42,6 +42,8 @@ app.post('/api/webhooks/paystack',
   express.raw({ type: 'application/json' }),
   handlePaystackWithdrawalWebhook
 );
+app.use('/api/payments/paystack/webhook', express.raw({ type: 'application/json' }));
+app.use('/api/webhooks/sendbox', express.raw({ type: 'application/json' }));
 // app.post('/api/webhooks/flutterwave-transfer',
 //   express.raw({ type: 'application/json' }),
 //   handleFlutterwaveTransferWebhook

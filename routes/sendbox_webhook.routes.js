@@ -1,13 +1,34 @@
 // routes/sendbox_webhook.routes.js  (NEW FILE)
 const express = require('express');
 const router = express.Router();
+const crypto = require('crypto');
 const db = require('../config/db');
 const { notifyBuyer } = require('../utils/sellerEmailService');
 
 router.post('/', async (req, res) => {
+  const secret = process.env.SENDBOX_WEBHOOK_SECRET;
+  const signature = req.headers['x-sendbox-signature'];
+  const rawBody = req.body;
+  if (!secret || !signature || !Buffer.isBuffer(rawBody)) {
+    return res.status(401).json({ received: false });
+  }
+
+  const expected = crypto.createHmac('sha512', secret).update(rawBody).digest();
+  const received = Buffer.from(signature, 'hex');
+  if (received.length !== expected.length || !crypto.timingSafeEqual(received, expected)) {
+    return res.status(401).json({ received: false });
+  }
+
+  let payload;
+  try {
+    payload = JSON.parse(rawBody.toString('utf8'));
+  } catch (error) {
+    return res.status(400).json({ received: false });
+  }
+
   res.status(200).json({ received: true });
   try {
-    const { code, status, status_code, courier } = req.body;
+    const { code, status, status_code, courier } = payload;
     if (!code) return;
     const newStatusCode = status_code || status?.code;
 

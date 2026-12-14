@@ -298,10 +298,18 @@ const paystackWebhook = async (req, res) => {
       return res.status(401).json({ message: 'Invalid signature' });
     }
 
+    let event;
+    try {
+      event = Buffer.isBuffer(req.body)
+        ? JSON.parse(req.body.toString('utf8'))
+        : req.body;
+    } catch (error) {
+      return res.status(400).json({ received: false });
+    }
+
     // Acknowledge immediately (Paystack retries if no 200 within 20s)
     res.status(200).json({ received: true });
 
-    const event = req.body;
     console.log(`📣 Paystack webhook: ${event.event}`);
 
     if (event.event === 'charge.success') {

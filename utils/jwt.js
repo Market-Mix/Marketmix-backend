@@ -5,9 +5,9 @@ const jwt = require('jsonwebtoken');
  * @param {Object} payload - User data to encode
  * @returns {String} JWT token
  */
-const generateToken = (payload) => {
+const generateToken = (payload, opts = {}) => {
   return jwt.sign(payload, process.env.JWT_SECRET, {
-    expiresIn: process.env.JWT_EXPIRE || '7d'
+    expiresIn: opts.expiresIn || process.env.JWT_EXPIRE || '7d'
   });
 };
 

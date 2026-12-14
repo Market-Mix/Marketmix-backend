@@ -10,26 +10,6 @@ const { createDedupedNotification } = require('../controllers/notification.contr
 const { getPaymentSummaryForRefundCase } = require('../services/refundPaymentPreparationService');
 const { syncRefundCase } = require('../utils/refundSync');
 
-const SUPABASE_URL = process.env.SUPABASE_URL || 'https://zfyoxmwwuwgvaevwlgzn.supabase.co';
-const SUPABASE_SERVICE_KEY = process.env.SUPABASE_SERVICE_KEY;
-
-function getSupabaseHeaders() {
-  return {
-    Authorization: `Bearer ${SUPABASE_SERVICE_KEY}`,
-    apikey: SUPABASE_SERVICE_KEY,
-    'Content-Type': 'application/json'
-  };
-}
-
-function ensureSupabaseConfigured(res) {
-  if (!SUPABASE_SERVICE_KEY) {
-    console.error('❌ SUPABASE_SERVICE_KEY not configured');
-    res.status(500).json({ success: false, message: 'Server misconfiguration: Supabase service key not available' });
-    return false;
-  }
-  return true;
-}
-
 async function notifyRefundStakeholders({ refundCase, title, message, link = null }) {
   if (!refundCase) return;
 
@@ -61,50 +41,21 @@ async function notifyRefundStakeholders({ refundCase, title, message, link = nul
 router.get('/seller', protect, isSeller, async (req, res) => {
   try {
     const sellerId = req.user.id;
-    
-    if (!ensureSupabaseConfigured(res)) return;
-
-    const queryUrl = `${SUPABASE_URL}/rest/v1/refund_cases?select=id&seller_id=eq.${encodeURIComponent(sellerId)}&count=exact`;
-    
-    const response = await fetch(queryUrl, {
-      method: 'GET',
-      headers: {
-        ...getSupabaseHeaders(),
-        'Prefer': 'count=exact'
-      }
-    });
-
-    if (!response.ok) {
-      const errorText = await response.text();
-      console.error(`❌ Supabase refund count fetch failed: ${response.status} ${response.statusText}`);
-      // Return 0 count as fallback instead of error
-      return sendSuccess(res, 200, 'Seller refunds fetched', { count: 0, refunds: [] });
-    }
-
-    const refundCases = await response.json();
-    // Supabase returns an exact count in the Content-Range header when using Prefer: count=exact
-    const contentRange = response.headers.get('content-range');
-    let count = 0;
-    if (contentRange) {
-      // Format: 0-9/123  -> total is after '/'
-      const parts = contentRange.split('/');
-      if (parts.length === 2) {
-        const parsed = parseInt(parts[1], 10);
-        if (!Number.isNaN(parsed)) count = parsed;
-      }
-    }
-    // Fallback to array length if header missing
-    if (!count && Array.isArray(refundCases)) count = refundCases.length;
+    const [refundCasesRes, countRes] = await Promise.all([
+      db.query('SELECT * FROM refund_cases WHERE seller_id = $1', [sellerId]),
+      db.query('SELECT COUNT(*) AS count FROM refund_cases WHERE seller_id = $1', [sellerId])
+    ]);
+    const refundCases = refundCasesRes.rows;
+    const count = parseInt(countRes.rows[0]?.count || 0, 10);
 
     console.log(`✅ Refund count fetched for seller ${sellerId}: ${count}`);
     return sendSuccess(res, 200, 'Seller refunds fetched successfully', {
       count,
-      refunds: Array.isArray(refundCases) ? refundCases : []
+      refunds: refundCases
     });
   } catch (error) {
     console.error('❌ Error in /api/refunds/seller:', error);
-    // Return 0 count as fallback instead of error
-    return sendSuccess(res, 200, 'Seller refunds fetched', { count: 0, refunds: [] });
+    return sendError(res, 500, 'Unable to fetch seller refunds', error.message);
   }
 });
 
@@ -129,8 +80,6 @@ router.post('/create', protect, async (req, res) => {
       console.error('❌ Missing required refund fields:', missing);
       return res.status(400).json({ success: false, message: 'Missing required fields', missing });
     }
-
-    if (!ensureSupabaseConfigured(res)) return;
 
     const orderItemRes = await db.query(
       `SELECT oi.seller_id, oi.product_id
@@ -202,36 +151,16 @@ router.post('/create', protect, async (req, res) => {
       updated_at: new Date().toISOString()
     };
 
-    console.log('📦 Refund payload prepared for Supabase insert:', refundPayload);
     console.log('Final refund insert payload:', refundPayload);
 
-    console.log('📦 Inserting refund case into Supabase:', refundPayload);
-
-    const insertResponse = await fetch(`${SUPABASE_URL}/rest/v1/refund_cases`, {
-      method: 'POST',
-      headers: {
-        ...getSupabaseHeaders(),
-        Prefer: 'return=representation'
-      },
-      body: JSON.stringify(refundPayload)
-    });
-
-    const insertedData = await insertResponse.json().catch(async () => {
-      const text = await insertResponse.text().catch(() => 'No body');
-      return { errorBody: text };
-    });
-
-    if (!insertResponse.ok) {
-      console.error(`❌ Supabase insert failed: ${insertResponse.status} ${insertResponse.statusText}`);
-      console.error('Supabase error body:', insertedData);
-      return res.status(insertResponse.status).json({ success: false, message: 'Failed to create refund case', details: insertedData });
-    }
-
-    const refundCase = Array.isArray(insertedData) ? insertedData[0] : insertedData;
-    if (!refundCase || !refundCase.id) {
-      console.error('❌ Missing refund case ID after insert', insertedData);
-      return res.status(500).json({ success: false, message: 'Refund case created but no ID returned' });
-    }
+    const fields = Object.keys(refundPayload);
+    const values = Object.values(refundPayload);
+    const placeholders = values.map((_, index) => `$${index + 1}`).join(', ');
+    const insertResult = await db.query(
+      `INSERT INTO refund_cases (${fields.join(', ')}) VALUES (${placeholders}) RETURNING *`,
+      values
+    );
+    const refundCase = insertResult.rows[0];
 
     syncRefundCase(refundCase).catch(() => {});
 
@@ -287,19 +216,20 @@ router.post('/create', protect, async (req, res) => {
   }
 });
 
-async function fetchRefundCaseById(refundId) {
-  const response = await fetch(`${SUPABASE_URL}/rest/v1/refund_cases?id=eq.${encodeURIComponent(refundId)}&select=*`, {
-    method: 'GET',
-    headers: getSupabaseHeaders()
-  });
+async function fetchRefundCaseById(id) {
+  const result = await db.query('SELECT * FROM refund_cases WHERE id = $1', [id]);
+  return result.rows[0] || null;
+}
 
-  if (!response.ok) {
-    const text = await response.text().catch(() => 'Unable to read Supabase response');
-    throw new Error(`Supabase fetch failed: ${response.status} ${response.statusText} - ${text}`);
-  }
-
-  const data = await response.json();
-  return Array.isArray(data) && data.length > 0 ? data[0] : null;
+async function updateRefundCaseById(id, fields) {
+  const entries = Object.entries(fields);
+  const assignments = entries.map(([column], index) => `${column} = $${index + 2}`).join(', ');
+  const values = entries.map(([, value]) => value);
+  const result = await db.query(
+    `UPDATE refund_cases SET ${assignments} WHERE id = $1 RETURNING *`,
+    [id, ...values]
+  );
+  return result.rows[0] || null;
 }
 
 function isRefundParticipant(refundCase, userId) {
@@ -315,8 +245,6 @@ router.post('/chat-started', protect, async (req, res) => {
     if (!refund_id) {
       return res.status(400).json({ success: false, message: 'Missing refund_id' });
     }
-
-    if (!ensureSupabaseConfigured(res)) return;
 
     const refundCase = await fetchRefundCaseById(refund_id);
     if (!refundCase) {
@@ -336,27 +264,9 @@ router.post('/chat-started', protect, async (req, res) => {
       updated_at: new Date().toISOString()
     };
 
-    const response = await fetch(`${SUPABASE_URL}/rest/v1/refund_cases?id=eq.${encodeURIComponent(refund_id)}`, {
-      method: 'PATCH',
-      headers: {
-        ...getSupabaseHeaders(),
-        Prefer: 'return=representation'
-      },
-      body: JSON.stringify(updatePayload)
-    });
-
-    const updatedData = await response.json().catch(async () => {
-      const text = await response.text().catch(() => 'No body');
-      return { errorBody: text };
-    });
-
-    if (!response.ok) {
-      console.error(`❌ Failed updating chat_started for refund ${refund_id}: ${response.status} ${response.statusText}`);
-      return res.status(response.status).json({ success: false, message: 'Failed to mark chat started', details: updatedData });
-    }
-
+    const updatedCase = await updateRefundCaseById(refund_id, updatePayload);
+    if (!updatedCase) return res.status(404).json({ success: false, message: 'Refund case not found' });
     console.log(`✅ Chat started marked for refund ${refund_id}`);
-    const updatedCase = Array.isArray(updatedData) ? updatedData[0] : updatedData;
     syncRefundCase(updatedCase).catch(() => {});
     return res.status(200).json({ success: true, refundCase: updatedCase });
   } catch (error) {
@@ -374,8 +284,6 @@ router.post('/mark-resolved', protect, isSeller, async (req, res) => {
       return res.status(400).json({ success: false, message: 'Missing refund_id' });
     }
 
-    if (!ensureSupabaseConfigured(res)) return;
-
     const refundCase = await fetchRefundCaseById(refund_id);
     if (!refundCase) {
       return res.status(404).json({ success: false, message: 'Refund case not found' });
@@ -391,27 +299,9 @@ router.post('/mark-resolved', protect, isSeller, async (req, res) => {
       updated_at: new Date().toISOString()
     };
 
-    const response = await fetch(`${SUPABASE_URL}/rest/v1/refund_cases?id=eq.${encodeURIComponent(refund_id)}`, {
-      method: 'PATCH',
-      headers: {
-        ...getSupabaseHeaders(),
-        Prefer: 'return=representation'
-      },
-      body: JSON.stringify(updatePayload)
-    });
-
-    const updatedData = await response.json().catch(async () => {
-      const text = await response.text().catch(() => 'No body');
-      return { errorBody: text };
-    });
-
-    if (!response.ok) {
-      console.error(`❌ Failed marking refund ${refund_id} resolved by seller: ${response.status} ${response.statusText}`);
-      return res.status(response.status).json({ success: false, message: 'Failed to mark refund resolved', details: updatedData });
-    }
-
+    const updatedCase = await updateRefundCaseById(refund_id, updatePayload);
+    if (!updatedCase) return res.status(404).json({ success: false, message: 'Refund case not found' });
     console.log(`✅ Seller marked refund ${refund_id} resolved`);
-      const updatedCase = Array.isArray(updatedData) ? updatedData[0] : updatedData;
       syncRefundCase(updatedCase).catch(() => {});
       // Notify buyer that seller confirmed receipt of returned product
       try {
@@ -446,8 +336,6 @@ router.post('/buyer-satisfied', protect, isBuyer, async (req, res) => {
       return res.status(400).json({ success: false, message: 'Missing refund_id' });
     }
 
-    if (!ensureSupabaseConfigured(res)) return;
-
     const refundCase = await fetchRefundCaseById(refund_id);
     if (!refundCase) {
       return res.status(404).json({ success: false, message: 'Refund case not found' });
@@ -463,27 +351,9 @@ router.post('/buyer-satisfied', protect, isBuyer, async (req, res) => {
       updated_at: new Date().toISOString()
     };
 
-    const response = await fetch(`${SUPABASE_URL}/rest/v1/refund_cases?id=eq.${encodeURIComponent(refund_id)}`, {
-      method: 'PATCH',
-      headers: {
-        ...getSupabaseHeaders(),
-        Prefer: 'return=representation'
-      },
-      body: JSON.stringify(updatePayload)
-    });
-
-    const updatedData = await response.json().catch(async () => {
-      const text = await response.text().catch(() => 'No body');
-      return { errorBody: text };
-    });
-
-    if (!response.ok) {
-      console.error(`❌ Failed confirming buyer satisfaction for refund ${refund_id}: ${response.status} ${response.statusText}`);
-      return res.status(response.status).json({ success: false, message: 'Failed to confirm buyer satisfaction', details: updatedData });
-    }
-
+    const updatedCase = await updateRefundCaseById(refund_id, updatePayload);
+    if (!updatedCase) return res.status(404).json({ success: false, message: 'Refund case not found' });
     console.log(`✅ Buyer confirmed resolution for refund ${refund_id}`);
-      const updatedCase = Array.isArray(updatedData) ? updatedData[0] : updatedData;
       syncRefundCase(updatedCase).catch(() => {});
       // Notify buyer and seller that refund has been completed
       try {
@@ -528,8 +398,6 @@ router.post('/escalate', protect, async (req, res) => {
       return res.status(400).json({ success: false, message: 'Missing refund_id' });
     }
 
-    if (!ensureSupabaseConfigured(res)) return;
-
     const refundCase = await fetchRefundCaseById(refund_id);
     if (!refundCase) {
       return res.status(404).json({ success: false, message: 'Refund case not found' });
@@ -545,30 +413,14 @@ router.post('/escalate', protect, async (req, res) => {
       updated_at: new Date().toISOString()
     };
 
-    const response = await fetch(`${SUPABASE_URL}/rest/v1/refund_cases?id=eq.${encodeURIComponent(refund_id)}`, {
-      method: 'PATCH',
-      headers: {
-        ...getSupabaseHeaders(),
-        Prefer: 'return=representation'
-      },
-      body: JSON.stringify(updatePayload)
-    });
-
-    const updatedData = await response.json().catch(async () => {
-      const text = await response.text().catch(() => 'No body');
-      return { errorBody: text };
-    });
-
-    if (!response.ok) {
-      console.error(`❌ Failed escalating refund ${refund_id}: ${response.status} ${response.statusText}`);
-      return res.status(response.status).json({ success: false, message: 'Failed to escalate refund case', details: updatedData });
-    }
+    const updatedCase = await updateRefundCaseById(refund_id, updatePayload);
+    if (!updatedCase) return res.status(404).json({ success: false, message: 'Refund case not found' });
 
     console.log(`✅ Refund ${refund_id} escalated to MarketMix by ${req.user.id}`);
 
     // Notify buyer and seller that refund has been escalated to MarketMix
     try {
-      const updated = Array.isArray(updatedData) ? updatedData[0] : updatedData;
+      const updated = updatedCase;
       if (updated && updated.buyer_id) {
         await createDedupedNotification({
           userId: updated.buyer_id,
@@ -593,7 +445,6 @@ router.post('/escalate', protect, async (req, res) => {
       console.warn('Could not create escalation notifications:', e.message || e);
     }
 
-    const updatedCase = Array.isArray(updatedData) ? updatedData[0] : updatedData;
     syncRefundCase(updatedCase).catch(() => {});
     return res.status(200).json({ success: true, refundCase: updatedCase });
   } catch (error) {
@@ -620,24 +471,11 @@ router.get('/buyer/:buyerId', protect, async (req, res) => {
       return res.status(403).json({ success: false, message: 'Forbidden: buyer may only access their own refund cases' });
     }
 
-    if (!ensureSupabaseConfigured(res)) return;
-
-    const queryUrl = `${SUPABASE_URL}/rest/v1/refund_cases?select=*&buyer_id=eq.${encodeURIComponent(buyerId)}&order=created_at.desc`;
-    console.log('📦 Fetching refund cases from Supabase:', queryUrl);
-
-    const response = await fetch(queryUrl, {
-      method: 'GET',
-      headers: getSupabaseHeaders()
-    });
-
-    if (!response.ok) {
-      const errorText = await response.text();
-      console.error(`❌ Supabase refund fetch failed: ${response.status} ${response.statusText}`);
-      return res.status(response.status).json({ success: false, message: 'Failed to fetch refund cases', details: errorText });
-    }
-
-    const refundCases = await response.json();
-    const enrichedRefundCases = await Promise.all((refundCases || []).map(async (refundCase) => {
+    const refundCasesResult = await db.query(
+      'SELECT * FROM refund_cases WHERE buyer_id = $1 ORDER BY created_at DESC',
+      [buyerId]
+    );
+    const enrichedRefundCases = await Promise.all(refundCasesResult.rows.map(async (refundCase) => {
       try {
         const paymentSummary = await getPaymentSummaryForRefundCase(refundCase.id);
         return paymentSummary ? { ...refundCase, payment_summary: paymentSummary } : refundCase;
@@ -781,33 +619,11 @@ router.patch('/:caseId/status', protect, isAdmin, async (req, res) => {
       return res.status(400).json({ success: false, message: 'Missing caseId or status' });
     }
 
-    if (!ensureSupabaseConfigured(res)) return;
-
-    const updatePayload = {
+    const updatedCase = await updateRefundCaseById(caseId, {
       status,
       updated_at: new Date().toISOString()
-    };
-
-    const response = await fetch(`${SUPABASE_URL}/rest/v1/refund_cases?id=eq.${encodeURIComponent(caseId)}`, {
-      method: 'PATCH',
-      headers: {
-        ...getSupabaseHeaders(),
-        Prefer: 'return=representation'
-      },
-      body: JSON.stringify(updatePayload)
     });
-
-    const updatedData = await response.json().catch(async () => {
-      const text = await response.text().catch(() => 'No body');
-      return { errorBody: text };
-    });
-
-    if (!response.ok) {
-      console.error(`❌ Supabase refund update failed: ${response.status} ${response.statusText}`);
-      return res.status(response.status).json({ success: false, message: 'Failed to update refund case status', details: updatedData });
-    }
-
-    const updatedCase = Array.isArray(updatedData) ? updatedData[0] : updatedData;
+    if (!updatedCase) return res.status(404).json({ success: false, message: 'Refund case not found' });
     syncRefundCase(updatedCase).catch(() => {});
     return res.status(200).json({ success: true, refundCase: updatedCase });
   } catch (error) {
@@ -826,22 +642,7 @@ router.get('/:refundId', protect, async (req, res) => {
       return res.status(400).json({ success: false, message: 'Missing refundId' });
     }
 
-    if (!ensureSupabaseConfigured(res)) return;
-
-    // Fetch refund case
-    const caseRes = await fetch(`${SUPABASE_URL}/rest/v1/refund_cases?id=eq.${encodeURIComponent(refundId)}&select=*`, {
-      method: 'GET',
-      headers: getSupabaseHeaders()
-    });
-
-    if (!caseRes.ok) {
-      const text = await caseRes.text().catch(() => 'Unable to read response');
-      console.error(`❌ Failed to fetch refund case ${refundId}: ${caseRes.status}`);
-      return res.status(caseRes.status).json({ success: false, message: 'Failed to fetch refund case', details: text });
-    }
-
-    const cases = await caseRes.json();
-    const refundCase = Array.isArray(cases) && cases.length > 0 ? cases[0] : null;
+    const refundCase = await fetchRefundCaseById(refundId);
 
     if (!refundCase) {
       return res.status(404).json({ success: false, message: 'Refund case not found' });
@@ -860,12 +661,11 @@ router.get('/:refundId', protect, async (req, res) => {
       else if (refundCase.seller_id === userId) senderType = 'buyer';
       else if (req.user.role === 'admin') senderType = 'all'; // admins see all unread
 
-      let query = `SELECT COUNT(*) FROM refund_messages WHERE refund_case_id = '${refundId}' AND is_read = false`;
-      if (senderType !== 'all') {
-        query += ` AND sender_type = '${senderType}'`;
-      }
-
-      const countRes = await db.query(query);
+      const countRes = await db.query(
+        `SELECT COUNT(*) FROM refund_messages WHERE refund_case_id = $1 AND is_read = false
+         ${senderType !== 'all' ? 'AND sender_type = $2' : ''}`,
+        senderType !== 'all' ? [refundId, senderType] : [refundId]
+      );
       unreadCount = parseInt(countRes.rows[0]?.count || 0, 10);
     } catch (err) {
       console.warn('⚠️ Failed to count unread messages:', err.message);

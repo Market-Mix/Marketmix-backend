@@ -9,6 +9,7 @@ const {
   deleteAllNotifications
 } = require('../controllers/notification.controller');
 const { protect } = require('../middlewares/auth.middleware');
+const { isAdmin } = require('../middlewares/role.middleware');
 
 // IMPORTANT: More specific routes must come BEFORE parameterized routes
 
@@ -19,7 +20,7 @@ router.put('/read-all', protect, markAllAsRead);
 router.get('/', protect, getNotifications);
 
 // Create notification (admin/system)
-router.post('/', protect, createNotification);
+router.post('/', protect, isAdmin, createNotification);
 
 // Delete all notifications (MUST BE BEFORE /:notificationId)
 router.delete('/', protect, deleteAllNotifications);

@@ -1533,37 +1533,21 @@ router.get('/refund-cases', protect, isSeller, async (req, res) => {
   try {
     const sellerId = req.user.id;
 
-    const SUPABASE_URL = process.env.SUPABASE_URL || 'https://zfyoxmwwuwgvaevwlgzn.supabase.co';
-    const SUPABASE_SERVICE_KEY = process.env.SUPABASE_SERVICE_KEY;
-
-    if (!SUPABASE_SERVICE_KEY) {
-      console.warn('⚠️ SUPABASE_SERVICE_KEY not configured. Refund cases will not be fetched.');
-      return sendSuccess(res, 200, 'Refund cases (service key not configured)', []);
-    }
-
-    // Fetch refund cases from Supabase using service role key (request all fields so UI can render full details)
-    const response = await fetch(
-      `${SUPABASE_URL}/rest/v1/refund_cases?select=id,buyer_id,seller_id,order_id,order_item_id,product_name,complaint_text,evidence_url,status,resolution_status,marketmix_decision,marketmix_decision_reason,marketmix_decided_at,marketmix_decided_by,chat_started,seller_return_choice,seller_return_choice_at,return_received,shipping_status,courier_name,tracking_number,shipping_receipt_url,shipment_notes,buyer_shipped_at,created_at,updated_at&seller_id=eq.${sellerId}&order=created_at.desc`,
-      {
-        method: 'GET',
-        headers: {
-          'Authorization': `Bearer ${SUPABASE_SERVICE_KEY}`,
-          'apikey': SUPABASE_SERVICE_KEY,
-          'Content-Type': 'application/json'
-        }
-      }
-    );
-
-    if (!response.ok) {
-      console.error(`Supabase fetch failed: ${response.status} ${response.statusText}`);
-      const errorText = await response.text();
-      console.error('Supabase error:', errorText);
-      return sendError(res, response.status, 'Failed to fetch refund cases from Supabase', errorText);
-    }
-
-    const data = await response.json();
     // Enrich refund cases with local DB data (batched lookups for performance)
-    const cases = data || [];
+    const casesRes = await db.query(
+      `SELECT id, buyer_id, seller_id, order_id, order_item_id, product_name,
+              complaint_text, evidence_url, status, resolution_status,
+              marketmix_decision, marketmix_decision_reason, marketmix_decided_at,
+              marketmix_decided_by, chat_started, seller_return_choice,
+              seller_return_choice_at, return_received, shipping_status,
+              courier_name, tracking_number, shipping_receipt_url, shipment_notes,
+              buyer_shipped_at, created_at, updated_at
+       FROM refund_cases
+       WHERE seller_id = $1
+       ORDER BY created_at DESC`,
+      [sellerId]
+    );
+    const cases = casesRes.rows;
     const buyerIds = [...new Set(cases.map(c => c.buyer_id).filter(Boolean))];
     const orderItemIds = [...new Set(cases.map(c => c.order_item_id).filter(Boolean))];
     const orderIdsNeedingSum = [...new Set(

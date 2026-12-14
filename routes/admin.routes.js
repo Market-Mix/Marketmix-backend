@@ -14,17 +14,6 @@ const { recoverSellerDebtFromEscrowRelease } = require('../services/sellerDebtRe
 const { syncRefundCase } = require('../utils/refundSync');
 const { logAudit } = require('../utils/audit');
 
-const SUPABASE_URL = process.env.SUPABASE_URL || 'https://zfyoxmwwuwgvaevwlgzn.supabase.co';
-const SUPABASE_SERVICE_KEY = process.env.SUPABASE_SERVICE_KEY;
-
-function getSupabaseHeaders() {
-  return {
-    Authorization: `Bearer ${SUPABASE_SERVICE_KEY}`,
-    apikey: SUPABASE_SERVICE_KEY,
-    'Content-Type': 'application/json'
-  };
-}
-
 function truncateText(text, maxLength = 150) {
   if (!text || typeof text !== 'string') return '';
   const cleaned = text.trim();
@@ -333,32 +322,14 @@ router.get('/pending-actions', protect, isAdmin, requirePermission('Dashboard', 
       `SELECT COUNT(*) AS total FROM withdrawals WHERE status IN ('pending', 'processing')`
     );
 
-    let refundCasesCount = 0;
-    let escalatedCasesCount = 0;
-
-    if (SUPABASE_SERVICE_KEY) {
-      try {
-        const pendingCasesUrl = `${SUPABASE_URL}/rest/v1/refund_cases?select=id&or=(resolution_status.eq.awaiting_admin,resolution_status.eq.escalated)&limit=1`;
-        const escalatedCasesUrl = `${SUPABASE_URL}/rest/v1/refund_cases?select=id&resolution_status=eq.escalated&limit=1`;
-
-        const [pendingResp, escalatedResp] = await Promise.all([
-          fetch(pendingCasesUrl, { method: 'GET', headers: { ...getSupabaseHeaders(), Prefer: 'count=exact' } }),
-          fetch(escalatedCasesUrl, { method: 'GET', headers: { ...getSupabaseHeaders(), Prefer: 'count=exact' } })
-        ]);
-
-        if (pendingResp.ok) {
-          const pendingCount = pendingResp.headers.get('content-range')?.split('/')[1];
-          refundCasesCount = Number(pendingCount) || 0;
-        }
-
-        if (escalatedResp.ok) {
-          const escalatedCount = escalatedResp.headers.get('content-range')?.split('/')[1];
-          escalatedCasesCount = Number(escalatedCount) || 0;
-        }
-      } catch (supabaseErr) {
-        console.warn('Unable to fetch admin pending refund case counts from Supabase:', supabaseErr?.message || supabaseErr);
-      }
-    }
+    const refundCountsRes = await db.query(`
+      SELECT
+        COUNT(*) FILTER (WHERE resolution_status IN ('awaiting_admin', 'escalated')) AS pending,
+        COUNT(*) FILTER (WHERE resolution_status = 'escalated') AS escalated
+      FROM refund_cases
+    `);
+    const refundCasesCount = parseInt(refundCountsRes.rows[0]?.pending, 10) || 0;
+    const escalatedCasesCount = parseInt(refundCountsRes.rows[0]?.escalated, 10) || 0;
 
     return sendSuccess(res, 200, 'Pending action counts fetched', {
       pendingSellers: parseInt(sellersRes.rows[0]?.total, 10) || 0,
@@ -770,23 +741,13 @@ router.get('/marketplace-performance/chart', protect, isAdmin, requirePermission
 // Development-only route for admin refund testing page
 router.get('/refunds/pending', protect, isAdmin, requirePermission('Refunds', 'View'), async (req, res) => {
   try {
-    if (!SUPABASE_SERVICE_KEY) {
-      return sendError(res, 500, 'SUPABASE_SERVICE_KEY not configured');
-    }
-
-    const queryUrl = `${SUPABASE_URL}/rest/v1/refund_cases?select=id,status,resolution_status,created_at,order_id,product_name&or=(resolution_status.eq.awaiting_admin,resolution_status.eq.escalated)&order=created_at.desc`;
-    const response = await fetch(queryUrl, {
-      method: 'GET',
-      headers: getSupabaseHeaders()
-    });
-
-    if (!response.ok) {
-      const errorText = await response.text();
-      return sendError(res, response.status, 'Failed to fetch refund cases from Supabase', errorText);
-    }
-
-    const refundCases = await response.json();
-    const enriched = await enrichRefundCases(refundCases || []);
+    const refundCasesRes = await db.query(
+      `SELECT id, status, resolution_status, created_at, order_id, product_name
+       FROM refund_cases
+       WHERE resolution_status IN ('awaiting_admin', 'escalated')
+       ORDER BY created_at DESC`
+    );
+    const enriched = await enrichRefundCases(refundCasesRes.rows);
 
     return sendSuccess(res, 200, 'Refund cases fetched successfully', { refundCases: enriched });
   } catch (err) {
@@ -797,23 +758,8 @@ router.get('/refunds/pending', protect, isAdmin, requirePermission('Refunds', 'V
 // GET /api/admin/refunds
 router.get('/refunds', protect, isAdmin, requirePermission('Refunds', 'View'), async (req, res) => {
   try {
-    if (!SUPABASE_SERVICE_KEY) {
-      return sendError(res, 500, 'SUPABASE_SERVICE_KEY not configured');
-    }
-
-    const queryUrl = `${SUPABASE_URL}/rest/v1/refund_cases?select=*&order=created_at.desc`;
-    const response = await fetch(queryUrl, {
-      method: 'GET',
-      headers: getSupabaseHeaders()
-    });
-
-    if (!response.ok) {
-      const errorText = await response.text();
-      return sendError(res, response.status, 'Failed to fetch refund cases from Supabase', errorText);
-    }
-
-    const refundCases = await response.json();
-    const enriched = await enrichRefundCases(refundCases || []);
+    const refundCasesRes = await db.query('SELECT * FROM refund_cases ORDER BY created_at DESC');
+    const enriched = await enrichRefundCases(refundCasesRes.rows);
 
     for (const enrichedCase of enriched) {
       try {

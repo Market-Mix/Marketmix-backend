@@ -107,7 +107,7 @@ const register = async (req, res) => {
       id: user.id,
       email: user.email,
       role: user.role
-    });
+    }, user.role === 'admin' ? { expiresIn: '8h' } : undefined);
 
     return sendSuccess(res, 201, 'User registered successfully', {
       user: {
@@ -185,7 +185,7 @@ const googleRegister = async (req, res) => {
         id: user.id,
         email: user.email,
         role: user.role
-      });
+      }, user.role === 'admin' ? { expiresIn: '8h' } : undefined);
 
       return sendSuccess(res, 200, 'Login successful', {
         user: {
@@ -238,7 +238,7 @@ const googleRegister = async (req, res) => {
       id: user.id,
       email: user.email,
       role: user.role
-    });
+    }, user.role === 'admin' ? { expiresIn: '8h' } : undefined);
 
     console.log(`✅ New user registered via Google: ${user.email}`);
 
@@ -309,7 +309,7 @@ const googleLogin = async (req, res) => {
       id: user.id,
       email: user.email,
       role: user.role
-    });
+    }, user.role === 'admin' ? { expiresIn: '8h' } : undefined);
 
     if (user.role === 'seller') {
       notifySeller(user.id, 'newLogin', {
