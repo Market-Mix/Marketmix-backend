@@ -23,7 +23,7 @@ const requirePermission = (module, action) => async (req, res, next) => {
     const e = await getEffective(req.user?.id);
     if (!e.allowed) return sendError(res, 403, 'Admin access revoked');
     if (e.status !== 'active') return sendError(res, 403, `Admin account is ${e.status}`);
-    if (e.isSuper || granted(e.matrix[module]?.[action])) return next();
+    if (e.isSuper || granted(e.matrix?.[module]?.[action])) return next();
     return sendError(res, 403, `Missing permission: ${module} → ${action}`);
   } catch (err) {
     return sendError(res, 500, 'Permission check failed', err.message);

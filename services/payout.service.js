@@ -119,7 +119,15 @@ async function processWithdrawal(withdrawalId) {
     //   }
     // } else {
       // existing Paystack logic
-      const recipientCode = await ensureRecipient(wd);
+      let recipientCode;
+      try {
+        recipientCode = await ensureRecipient(wd);
+      } catch (err) {
+        await db.query(`UPDATE withdrawals SET status='failed', failure_reason=$1 WHERE id=$2`, [err.message, wd.id]);
+        await db.query(`UPDATE seller_profiles SET available_balance=available_balance+$1 WHERE user_id=$2`, [wd.amount, wd.seller_id]);
+        return { success: false, reason: err.message };
+      }
+
       const transferRes = await fetch('https://api.paystack.co/transfer', {
         method: 'POST',
         headers: { Authorization: `Bearer ${SECRET}`, 'Content-Type': 'application/json' },
@@ -134,10 +142,6 @@ async function processWithdrawal(withdrawalId) {
 
       const transfer = await transferRes.json();
       if (!transfer.status) {
-        await db.query(`UPDATE withdrawals SET status='failed', failure_reason=$1 WHERE id=$2`,
-          [transfer.message, wd.id]);
-        await db.query(`UPDATE seller_profiles SET available_balance=available_balance+$1 WHERE user_id=$2`,
-          [wd.amount, wd.seller_id]);
         return { success: false, reason: transfer.message };
       }
       gatewayRef = String(transfer.data?.id || '');

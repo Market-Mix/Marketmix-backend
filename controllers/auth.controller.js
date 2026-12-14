@@ -397,7 +397,7 @@ const login = async (req, res) => {
       id: user.id,
       email: user.email,
       role: user.role
-    });
+    }, user.role === 'admin' ? { expiresIn: '8h' } : undefined);
     await logAudit(user.id, 'USER_LOGIN', 'user', user.id, { description: `${user.role} logged in`, email: user.email });
 
      if (user.role === 'seller') {

@@ -11,6 +11,7 @@ const { processWithdrawal } = require('../services/payout.service');
 const { createDedupedNotification } = require('../controllers/notification.controller');
 const { getPaymentSummaryForRefundCase } = require('../services/refundPaymentPreparationService');
 const { recoverSellerDebtFromEscrowRelease } = require('../services/sellerDebtRecoveryService');
+const marketpay = require('../services/marketpay.service');
 const { syncRefundCase } = require('../utils/refundSync');
 const { logAudit } = require('../utils/audit');
 
@@ -190,7 +191,7 @@ router.post('/escrow/:escrowId/resolve', protect, isAdmin, requirePermission('Re
     await client.query('BEGIN');
 
     const escrowRes = await client.query(
-      `SELECT * FROM escrow_transactions WHERE id=$1 FOR UPDATE`,
+      `SELECT * FROM escrow_transactions WHERE id=$1 AND status IN ('held','disputed') FOR UPDATE`,
       [escrowId]
     );
     if (!escrowRes.rows.length) {
@@ -233,7 +234,22 @@ router.post('/escrow/:escrowId/resolve', protect, isAdmin, requirePermission('Re
       );
 
     } else {
-      // refund — in a real system you'd call gateway refund API here
+      const tx = (await client.query(
+        `SELECT * FROM payment_transactions WHERE order_id=$1 AND status='success' LIMIT 1`,
+        [escrow.order_id]
+      )).rows[0];
+      if (!tx) throw new Error('No successful payment to refund');
+
+      await marketpay.refundPayment(tx.provider, {
+        reference: tx.provider_reference,
+        amount: escrow.amount,
+        reason: notes
+      });
+      await client.query(
+        `UPDATE payment_transactions SET status='refunded', updated_at=NOW() WHERE id=$1`,
+        [tx.id]
+      );
+
       await client.query(
         `UPDATE escrow_transactions
          SET status='refunded', released_at=NOW(), notes=$2, updated_at=NOW()
@@ -315,7 +331,8 @@ router.get('/pending-actions', protect, isAdmin, requirePermission('Dashboard', 
     );
 
     const productsRes = await db.query(
-      `SELECT COUNT(*) AS total FROM products WHERE is_deleted = false AND is_active = false`
+      `SELECT COUNT(*) AS total FROM products
+       WHERE is_deleted = false AND is_active = false AND COALESCE(admin_disabled,false)=false`
     );
 
     const withdrawalsRes = await db.query(
@@ -1044,7 +1061,7 @@ router.post('/refunds/:refundId/reject', protect, isAdmin, requirePermission('Re
 router.post('/withdrawals/:id/process', protect, isAdmin, requirePermission('Withdrawals', 'Manage'), async (req, res) => {
   try {
     // Admin can force-process regardless of scheduled time
-    await db.query(`UPDATE withdrawals SET scheduled_for=NOW() WHERE id=$1`, [req.params.id]);
+    await db.query(`UPDATE withdrawals SET scheduled_for=NOW() WHERE id=$1 AND status='pending'`, [req.params.id]);
     const result = await processWithdrawal(req.params.id);
     if (result.success) await logAudit(req.user.id, 'WITHDRAWAL_PROCESSED', 'withdrawal', req.params.id);
     return sendSuccess(res, 200, 'Processing initiated', result);
@@ -1058,7 +1075,7 @@ router.post('/withdrawals/:id/reject', protect, isAdmin, requirePermission('With
   const { reason } = req.body;
   const wd = await db.query(
     `UPDATE withdrawals SET status='failed', failure_reason=$1, processed_at=NOW()
-     WHERE id=$2 AND status IN ('pending','processing') RETURNING seller_id, amount`,
+     WHERE id=$2 AND status='pending' RETURNING seller_id, amount`,
     [reason || 'Rejected by admin', req.params.id]
   );
   if (!wd.rows.length) return sendError(res, 404, 'Withdrawal not found');
@@ -1099,7 +1116,7 @@ router.get('/sellers/:sellerId/kyc/status', protect, isAdmin, requirePermission(
 });
 
 // ─── GET /api/admin/sellers — paginated seller directory ─────────────────────
-router.get('/sellers', protect, isAdmin, requirePermission('Sellers', 'View'), requirePermission('Seller KYC', 'View'), async (req, res) => {
+router.get('/sellers', protect, isAdmin, requirePermission('Sellers', 'View'), async (req, res) => {
   try {
     const { search, status, page = 1, limit = 20 } = req.query;
     const offset = (parseInt(page) - 1) * parseInt(limit);
@@ -1167,7 +1184,7 @@ router.get('/sellers', protect, isAdmin, requirePermission('Sellers', 'View'), r
 });
 
 // ─── GET /api/admin/sellers/:id — full seller detail for the drawer/view page ─
-router.get('/sellers/:id', protect, isAdmin, requirePermission('Sellers', 'View'), requirePermission('Seller KYC', 'View'), async (req, res) => {
+router.get('/sellers/:id', protect, isAdmin, requirePermission('Sellers', 'View'), async (req, res) => {
   try {
     const { id } = req.params;
 
@@ -1438,6 +1455,14 @@ router.post('/sellers/:sellerId/kyc/reject', protect, isAdmin, requirePermission
   }
 });
 
+// GET /api/admin/withdrawals/summary
+router.get('/withdrawals/summary', protect, isAdmin, requirePermission('Withdrawals', 'View'), async (req, res) => {
+  const r = (await db.query(`SELECT COALESCE(SUM(amount) FILTER (WHERE status='pending'),0) pending_amt, COUNT(*) FILTER (WHERE status='pending') pending_n,
+    COUNT(*) FILTER (WHERE status='success' AND processed_at::date=CURRENT_DATE) done_today, COALESCE(SUM(amount) FILTER (WHERE status='success'),0) paid,
+    COUNT(*) FILTER (WHERE status='failed') failed FROM withdrawals`)).rows[0];
+  return sendSuccess(res, 200, 'Summary', Object.fromEntries(Object.entries(r).map(([k, v]) => [k, +v])));
+});
+
 // GET /api/admin/withdrawals - list all withdrawals
 router.get('/withdrawals', protect, isAdmin, requirePermission('Withdrawals', 'View'), async (req, res) => {
   const { status, page = 1, limit = 20 } = req.query;
@@ -1447,7 +1472,7 @@ router.get('/withdrawals', protect, isAdmin, requirePermission('Withdrawals', 'V
   const params = status ? [status, limit, offset] : [limit, offset];
 
   const result = await db.query(
-    `SELECT w.*, sp.bank_account_name, sp.bank_name, u.email
+    `SELECT w.*, sp.bank_account_name, sp.bank_name, sp.business_name, w.processed_at, w.admin_approved, u.email
      FROM withdrawals w
      JOIN seller_profiles sp ON sp.user_id = w.seller_id
      JOIN users u ON u.id = w.seller_id
@@ -1467,7 +1492,7 @@ router.get('/withdrawals', protect, isAdmin, requirePermission('Withdrawals', 'V
 router.post('/withdrawals/:id/force-process', protect, isAdmin, requirePermission('Withdrawals', 'Manage'), async (req, res) => {
   try {
     await db.query(
-      `UPDATE withdrawals SET scheduled_for=NOW(), updated_at=NOW() WHERE id=$1`,
+      `UPDATE withdrawals SET scheduled_for=NOW(), updated_at=NOW() WHERE id=$1 AND status='pending'`,
       [req.params.id]
     );
     const { processWithdrawal } = require('../services/payout.service');
