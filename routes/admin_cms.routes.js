@@ -11,6 +11,10 @@ const { slugify } = require('../utils/slugify');
 
 const router = express.Router();
 router.use(protect, isAdmin);
+router.use((req, res, next) => {
+  if (req.method !== 'GET') res.on('finish', () => { if (res.statusCode < 400) require('./home.routes').bust(); });
+  next();
+});
 
 const upload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 5 * 1024 * 1024 },
   fileFilter: (req, f, cb) => f.mimetype.startsWith('image/') ? cb(null, true) : cb(new Error('Images only')) });

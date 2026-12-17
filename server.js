@@ -32,8 +32,8 @@ app.use((req, res, next) => {
 });
 
 // cache for public CMS reads
-app.use('/api/cms', (req, res, next) => { if (req.method === 'GET') res.setHeader('Cache-Control', 'public, max-age=60'); next(); });
-app.use('/api/home', (req, res, next) => { res.setHeader('Cache-Control', 'public, max-age=30'); next(); });
+app.use('/api/cms', (req, res, next) => { if (req.method === 'GET') res.setHeader('Cache-Control', 'no-cache'); next(); });
+app.use('/api/home', (req, res, next) => { res.setHeader('Cache-Control', 'no-cache'); next(); });
 
 // Logging middleware
 app.use(morgan(process.env.NODE_ENV === 'development' ? 'dev' : 'combined'));

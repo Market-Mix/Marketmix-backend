@@ -48,4 +48,5 @@ router.get('/', async (req, res) => {
     return sendSuccess(res, 200, 'Home', cache.data);
   } catch (e) { console.error('home:', e.message); return sendError(res, 500, 'Error loading home', e.message); }
 });
+router.bust = () => { cache = { at: 0, data: null }; };
 module.exports = router;
