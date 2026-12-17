@@ -17,10 +17,11 @@ const db = require('../config/db');
     CREATE TABLE IF NOT EXISTS cms_sections (
       key VARCHAR(30) PRIMARY KEY, label VARCHAR(60) NOT NULL,
       is_enabled BOOLEAN DEFAULT true, sort_order INT DEFAULT 0);
-    INSERT INTO cms_sections (key,label,sort_order) VALUES
-      ('hero','Hero Banner',1),('categories','Featured Categories',2),('products','Featured Products',3),
-      ('sellers','Featured Sellers',4),('testimonials','Testimonials',5),('blog','Blog Section',6),
-      ('newsletter','Newsletter',7),('footer','Footer',8) ON CONFLICT DO NOTHING;
+    INSERT INTO cms_sections(key,label,is_enabled,sort_order) VALUES
+      ('hero','Hero slider',true,1),('featured_stores','Featured stores',true,2),('flash_sales','Flash sales',true,3),
+      ('categories','Popular categories',true,4),('best_selling','Best selling',true,5),('new_arrivals','New arrivals',true,6),
+      ('recommended','Recommended',true,7),('following_shops','Shops you follow',true,8),('blog','Blog',true,9)
+    ON CONFLICT (key) DO UPDATE SET label=EXCLUDED.label, sort_order=EXCLUDED.sort_order;
 
     CREATE TABLE IF NOT EXISTS cms_banners (
       id UUID PRIMARY KEY DEFAULT gen_random_uuid(),

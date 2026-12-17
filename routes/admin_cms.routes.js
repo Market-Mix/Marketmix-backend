@@ -131,6 +131,13 @@ router.get('/sections', requirePermission('Website CMS', 'View'), wrap(async (re
   const r = await db.query(`SELECT key,label,is_enabled FROM cms_sections ORDER BY sort_order`);
   return sendSuccess(res, 200, 'Sections', { sections: r.rows.map(s => ({ key: s.key, label: s.label, isEnabled: s.is_enabled })) });
 }));
+router.put('/sections/reorder', requirePermission('Website CMS', 'Edit'), wrap(async (req, res) => {
+  const keys = Array.isArray(req.body.keys) ? req.body.keys : [];
+  if (!keys.length) throw httpErr(400, 'keys required');
+  await db.query(`UPDATE cms_sections s SET sort_order=v.i FROM unnest($1::text[]) WITH ORDINALITY v(k,i) WHERE s.key=v.k`, [keys]);
+  await audit(req, 'CMS_SECTION_TOGGLED', 'cms_section', null, { title: 'Homepage order changed' });
+  return sendSuccess(res, 200, 'Reordered');
+}));
 router.put('/sections/:key', requirePermission('Website CMS', 'Edit'), wrap(async (req, res) => {
   const r = await db.query(`UPDATE cms_sections SET is_enabled=$1 WHERE key=$2 RETURNING label`, [!!req.body.isEnabled, req.params.key]);
   if (!r.rows.length) throw httpErr(404, 'Section not found');

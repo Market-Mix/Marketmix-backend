@@ -33,6 +33,7 @@ app.use((req, res, next) => {
 
 // cache for public CMS reads
 app.use('/api/cms', (req, res, next) => { if (req.method === 'GET') res.setHeader('Cache-Control', 'public, max-age=60'); next(); });
+app.use('/api/home', (req, res, next) => { res.setHeader('Cache-Control', 'public, max-age=30'); next(); });
 
 // Logging middleware
 app.use(morgan(process.env.NODE_ENV === 'development' ? 'dev' : 'combined'));
@@ -107,6 +108,7 @@ app.use('/api/admin/reviews', require('./routes/admin_reviews.routes'));
 app.use('/api/admin/support', require('./routes/admin_support.routes'));
 app.use('/api/support', require('./routes/support.routes'));
 app.use('/api/cms', require('./routes/cms_public.routes'));
+app.use('/api/home', require('./routes/home.routes'));
 app.use('/api/admin/sales-reports', require('./routes/admin_sales_reports.routes'));
 app.use('/api/admin', adminRoutes);
 app.use('/api/products', productsRoutes);
