@@ -208,6 +208,7 @@ const getNotifications = async (req, res) => {
     // Include reference_id column when available in the data JSONB
     const selectParts = ['id', 'user_id', 'title', 'message', 'type', linkSelect, 'is_read', 'created_at', 'updated_at'];
     if (referenceSelect) selectParts.push(referenceSelect);
+    selectParts.push(`data->>'banner_url' AS banner_url`);
     let query = `
       SELECT ${selectParts.join(', ')}
       FROM notifications
@@ -246,6 +247,7 @@ const getNotifications = async (req, res) => {
         type: notif.type,
         link: notif.link,
         referenceId: referenceId || null,
+        bannerUrl: notif.banner_url || null,
         isRead: notif.is_read,
         createdAt: notif.created_at,
         updatedAt: notif.updated_at
