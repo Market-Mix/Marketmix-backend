@@ -6,6 +6,9 @@ const { notifySeller } = require('../utils/sellerEmailService');
 const crypto = require('crypto');
 const sendEmail = require('../utils/sendEmail');
 const { logAudit } = require('../utils/audit');
+const { OAuth2Client } = require('google-auth-library');
+
+const googleClient = new OAuth2Client();
 
 const createSellerWelcomeNotification = async (userId) => {
   try {
@@ -126,215 +129,57 @@ const register = async (req, res) => {
   }
 };
 
-/**
- * @desc    Register user with Google OAuth
- * @route   POST /api/auth/google-register
- * @access  Public
- */
-const googleRegister = async (req, res) => {
+const googleAuth = async (req, res) => {
   try {
-    const { 
-      email, 
-      firstName, 
-      lastName, 
-      googleId, 
-      google_id, 
-      role, 
-      avatar_url
-    } = req.body;
+    const { credential, role, intent } = req.body;
+    const audience = process.env.GOOGLE_CLIENT_ID;
+    if (!audience) return sendError(res, 500, 'Google sign-in not configured');
+    if (!credential || !['buyer', 'seller'].includes(role)) return sendError(res, 400, 'Invalid request');
 
-    // Use either googleId or google_id (frontend might send either)
-    const finalGoogleId = googleId || google_id;
+    let g;
+    try { g = (await googleClient.verifyIdToken({ idToken: credential, audience })).getPayload(); }
+    catch { return sendError(res, 401, 'Google verification failed'); }
+    if (!g.email_verified) return sendError(res, 401, 'Google email not verified');
 
-    // Validate required fields
-    if (!email || !finalGoogleId || !firstName) {
-      return sendError(res, 400, 'Please provide email, Google ID, and name');
+    let { rows: [user] } = await db.query(
+      `SELECT * FROM users WHERE google_id = $1 OR LOWER(email) = LOWER($2)
+       ORDER BY (google_id = $1) DESC NULLS LAST LIMIT 1`, [g.sub, g.email]);
+    const isNew = !user;
+
+    if (user) {
+      if (user.is_deleted) return sendError(res, 403, 'This account has been deleted');
+      if (user.is_suspended && (!user.suspended_until || new Date(user.suspended_until) > new Date()))
+        return sendError(res, 403, 'Your account has been suspended.', suspendedPayload(user));
+      if (user.role !== role) return sendError(res, 403, `This email is registered as a ${user.role}`);
+      if (user.google_id && user.google_id !== g.sub) return sendError(res, 409, 'Email linked to another Google account');
+      if (!user.google_id) await db.query('UPDATE users SET google_id = $1 WHERE id = $2', [g.sub, user.id]);
+    } else {
+      if (intent !== 'signup') return sendError(res, 404, 'Account not found. Please sign up first.');
+      const first = g.given_name || g.name || g.email.split('@')[0];
+      ({ rows: [user] } = await db.query(
+        `INSERT INTO users (email, first_name, last_name, role, google_id, avatar_url, is_verified)
+         VALUES ($1,$2,$3,$4,$5,$6,true) RETURNING *`,
+        [g.email.toLowerCase(), first, g.family_name || first, role, g.sub, g.picture || null]));
+      await logAudit(user.id, 'USER_REGISTERED', 'user', user.id, { role, via: 'google' });
+      if (role === 'seller') await createSellerWelcomeNotification(user.id);
     }
 
-    // Validate role
-    const validRoles = ['buyer', 'seller'];
-    if (role && !validRoles.includes(role)) {
-      return sendError(res, 400, 'Invalid role. Must be either buyer or seller');
-    }
+    // KYC and withdrawals need this row
+    if (role === 'seller') await db.query(
+      `INSERT INTO seller_profiles (user_id, business_name, business_email)
+       VALUES ($1,$2,$3) ON CONFLICT (user_id) DO NOTHING`,
+      [user.id, `${user.first_name}'s Store`, user.email]);
 
-    // Check if user already exists by email or google_id
-    const existingUser = await db.query(
-      'SELECT * FROM users WHERE email = $1 OR google_id = $2', 
-      [email, finalGoogleId]
-    );
-
-    if (existingUser.rows.length > 0) {
-      const user = existingUser.rows[0];
-
-      // Check if account is deleted
-      if (user.is_deleted) {
-        return sendError(res, 400, 'This account has been deleted. Please contact support.');
-      }
-
-      // If user exists but doesn't have google_id, link the Google account
-      if (!user.google_id) {
-        await db.query(
-          'UPDATE users SET google_id = $1, avatar_url = COALESCE(avatar_url, $2) WHERE id = $3',
-          [finalGoogleId, avatar_url || null, user.id]
-        );
-        console.log(`✅ Linked Google account to existing user: ${user.email}`);
-      }
-
-      // Generate token for existing user
-      const token = generateToken({
-        id: user.id,
-        email: user.email,
-        role: user.role
-      }, user.role === 'admin' ? { expiresIn: '8h' } : undefined);
-
-      return sendSuccess(res, 200, 'Login successful', {
-        user: {
-          id: user.id,
-          email: user.email,
-          firstName: user.first_name,
-          lastName: user.last_name,
-          phone: user.phone,
-          role: user.role,
-          avatar_url: user.avatar_url,
-          google_id: user.google_id
-        },
-        token
-      });
-    }
-
-    // Create new user with Google OAuth (no password needed)
-    // Do NOT insert a null into password_hash if the column is NOT NULL in the DB.
-    const result = await db.query(
-      `INSERT INTO users (
-        email,
-        first_name,
-        last_name,
-        role,
-        google_id,
-        avatar_url,
-        is_verified
-      )
-      VALUES ($1, $2, $3, $4, $5, $6, $7)
-      RETURNING id, email, first_name, last_name, phone, role, avatar_url, google_id, created_at`,
-      [
-        email,
-        firstName,
-        lastName || firstName,
-        role || 'buyer',
-        finalGoogleId,
-        avatar_url || null,
-        true // Google users are auto-verified
-      ]
-    );
-
-    const user = result.rows[0];
-
-    if (user.role === 'seller') {
-      await createSellerWelcomeNotification(user.id);
-    }
-
-    // Generate token
-    const token = generateToken({
-      id: user.id,
-      email: user.email,
-      role: user.role
-    }, user.role === 'admin' ? { expiresIn: '8h' } : undefined);
-
-    console.log(`✅ New user registered via Google: ${user.email}`);
-
-    return sendSuccess(res, 201, 'User registered successfully with Google', {
-      user: {
-        id: user.id,
-        email: user.email,
-        firstName: user.first_name,
-        lastName: user.last_name,
-        phone: user.phone,
-        role: user.role,
-        avatar_url: user.avatar_url,
-        google_id: user.google_id
-      },
-      token
+    await logAudit(user.id, 'USER_LOGIN', 'user', user.id, { via: 'google' });
+    const token = generateToken({ id: user.id, email: user.email, role: user.role });
+    return sendSuccess(res, isNew ? 201 : 200, 'Success', {
+      token,
+      user: { id: user.id, email: user.email, firstName: user.first_name,
+              lastName: user.last_name, role: user.role, avatar_url: user.avatar_url }
     });
   } catch (error) {
-    console.error('❌ Google register error:', error);
-    return sendError(res, 500, 'Error registering user with Google', error);
-  }
-};
-
-/**
- * @desc    Login user with Google OAuth
- * @route   POST /api/auth/google-login
- * @access  Public
- */
-const googleLogin = async (req, res) => {
-  try {
-    const { email, googleId, google_id } = req.body;
-
-    // Use either googleId or google_id
-    const finalGoogleId = googleId || google_id;
-
-    // Validate input
-    if (!email || !finalGoogleId) {
-      return sendError(res, 400, 'Please provide email and Google ID');
-    }
-
-    // Check if user exists and is not deleted
-    const result = await db.query(
-      'SELECT * FROM users WHERE (email = $1 OR google_id = $2) AND is_deleted = FALSE', 
-      [email, finalGoogleId]
-    );
-
-    if (result.rows.length === 0) {
-      return sendError(res, 401, 'User not found. Please sign up first.');
-    }
-
-    const user = result.rows[0];
-
-    if (user.role !== 'admin' && user.is_suspended &&
-        (!user.suspended_until || new Date(user.suspended_until) > new Date())) {
-      return sendError(res, 403, 'Your account has been suspended.', suspendedPayload(user));
-    }
-
-    // If user doesn't have google_id yet, link it
-    if (!user.google_id) {
-      await db.query(
-        'UPDATE users SET google_id = $1 WHERE id = $2',
-        [finalGoogleId, user.id]
-      );
-      user.google_id = finalGoogleId;
-    }
-
-    // Generate token
-    const token = generateToken({
-      id: user.id,
-      email: user.email,
-      role: user.role
-    }, user.role === 'admin' ? { expiresIn: '8h' } : undefined);
-
-    if (user.role === 'seller') {
-      notifySeller(user.id, 'newLogin', {
-        ip: req.ip,
-        device: req.headers['user-agent']?.substring(0, 80),
-        time: new Date().toLocaleString()
-      }).catch(() => {});
-    }
-
-    return sendSuccess(res, 200, 'Login successful', {
-      user: {
-        id: user.id,
-        email: user.email,
-        firstName: user.first_name,
-        lastName: user.last_name,
-        phone: user.phone,
-        role: user.role,
-        avatar_url: user.avatar_url,
-        google_id: user.google_id
-      },
-      token
-    });
-  } catch (error) {
-    console.error('❌ Google login error:', error);
-    return sendError(res, 500, 'Error logging in with Google', error);
+    console.error('Google auth error:', error);
+    return sendError(res, 500, 'Google sign-in failed');
   }
 };
 
@@ -1014,8 +859,7 @@ const resetPassword = async (req, res) => {
 // UPDATE YOUR MODULE.EXPORTS to include all functions:
 module.exports = {
   register,
-  googleRegister,
-  googleLogin,
+  googleAuth,
   login,
   forgotPassword,
   resetPassword,

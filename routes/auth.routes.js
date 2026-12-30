@@ -2,8 +2,7 @@ const express = require('express');
 const router = express.Router();
 const {
   register,
-  googleRegister,
-  googleLogin,
+  googleAuth,
   login,
   forgotPassword,
   resetPassword,
@@ -32,8 +31,7 @@ router.post('/register', register);
 router.post('/login', loginLimiter, login);
 
 // Public routes - Google OAuth Authentication
-router.post('/google-register', googleRegister);
-router.post('/google-login', googleLogin);
+router.post('/google', loginLimiter, googleAuth);
 
 // Public routes - Password Reset
 router.post('/forgot-password', forgotPassword);
